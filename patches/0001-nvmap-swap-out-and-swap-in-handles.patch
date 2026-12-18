@@ -1,0 +1,988 @@
+--- a/nvidia-oot/drivers/video/tegra/nvmap/Makefile
++++ b/nvidia-oot/drivers/video/tegra/nvmap/Makefile
+@@ -28,7 +28,8 @@
+ 	nvmap_tag.o \
+ 	nvmap_stats.o \
+ 	nvmap_carveout.o \
+-	nvmap_kasan_wrapper.o
++	nvmap_kasan_wrapper.o \
++	nvmap_swap.o
+ 
+ ifdef CONFIG_DEBUG_FS
+ nvmap-y += nvmap_debug.o
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_cache.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_cache.c
+@@ -276,6 +276,12 @@
+ 		return -EPERM;
+ 	}
+ 
++	/*
++	 * TODO(swap): a swapped-out handle has no pages. Cache maintenance is a
++	 * no-op for it, so check h->swapped_out and the kmap count under the same
++	 * h->lock and return 0. Not implemented yet; callers must not reach here
++	 * while the handle is swapped out.
++	 */
+ 	nvmap_kmaps_inc(h);
+ 	if (op == NVMAP_CACHE_OP_INV)
+ 		op = NVMAP_CACHE_OP_WB_INV;
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_core.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_core.c
+@@ -70,6 +70,12 @@
+ 	if (h->vaddr)
+ 		return h->vaddr;
+ 
++	/*
++	 * TODO(swap): swap in under h->lock (nvmap_swap_from_shmem) and take the
++	 * kmap count with nvmap_kmaps_inc_no_lock in the same critical section.
++	 * Not implemented yet: vmap of a swapped-out handle is not supported.
++	 */
++
+ 	nvmap_kmaps_inc(h);
+ 	prot = nvmap_pgprot(h, PG_PROT_KERNEL);
+ 
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_debug.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_debug.c
+@@ -331,6 +331,10 @@
+ 		if (!pss)
+ 			continue;
+ 
++		/*
++		 * TODO(swap): skip swapped-out handles here (pgalloc.pages is NULL).
++		 * Do not read this file while a handle is being swapped out.
++		 */
+ 		for (i = 0; i < h->size >> PAGE_SHIFT; i++) {
+ 			struct page *page = nvmap_to_page(h->pgalloc.pages[i]);
+ 
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.c
+@@ -15,6 +15,7 @@
+ #include <linux/export.h>
+ #include <linux/nvmap.h>
+ #include <linux/dma-buf.h>
++#include <linux/dma-resv.h>
+ #include <linux/spinlock.h>
+ #include <linux/mutex.h>
+ #include <linux/atomic.h>
+@@ -33,6 +34,7 @@
+ #include "nvmap_alloc.h"
+ #include "nvmap_dmabuf.h"
+ #include "nvmap_handle.h"
++#include "nvmap_swap.h"
+ 
+ #define NVMAP_DMABUF_ATTACH  nvmap_dmabuf_attach
+ 
+@@ -94,6 +96,32 @@
+ 	dev_dbg(attach->dev, "%s() 0x%p\n", __func__, info->handle);
+ }
+ 
++/*
++ * Called by the dma-buf core (under the dma_buf resv lock) when a static
++ * importer attaches to this now-dynamic exporter, or on dma_buf_pin().
++ * Pinned handles must never be swapped out, so only count them here;
++ * swap-in happens in map_dma_buf.
++ */
++static int nvmap_dmabuf_pin(struct dma_buf_attachment *attach)
++{
++	struct nvmap_handle_info *info = attach->dmabuf->priv;
++	int cnt = atomic_inc_return(&info->handle->static_count);
++
++	dev_dbg(attach->dev, "%s() h=0x%p ro=%d static_count=%d\n",
++		__func__, info->handle, info->is_ro, cnt);
++	return 0;
++}
++
++static void nvmap_dmabuf_unpin(struct dma_buf_attachment *attach)
++{
++	struct nvmap_handle_info *info = attach->dmabuf->priv;
++	int cnt = atomic_dec_return(&info->handle->static_count);
++
++	dev_dbg(attach->dev, "%s() h=0x%p ro=%d static_count=%d\n",
++		__func__, info->handle, info->is_ro, cnt);
++	WARN_ON(cnt < 0);
++}
++
+ static inline bool access_vpr_phys(struct device *dev)
+ {
+ 	if (!iommu_get_domain_for_dev(dev))
+@@ -157,6 +185,7 @@
+ {
+ 	struct nvmap_handle_info *info = attach->dmabuf->priv;
+ 	int ents = 0;
++	int err = 0;
+ 	struct sg_table *sgt = NULL;
+ #ifdef NVMAP_CONFIG_DEBUG_MAPS
+ 	char *device_name = NULL;
+@@ -176,6 +205,19 @@
+ 		(dir != DMA_TO_DEVICE))
+ 		return ERR_PTR(-EACCES);
+ 
++	/*
++	 * Every device access to the pages goes through map_dma_buf, so swap in
++	 * here. Must happen before maps_lock: finish takes h->lock -> maps_lock.
++	 * The caller holds the resv lock, which excludes a concurrent swap-out.
++	 */
++	mutex_lock(&info->handle->lock);
++	err = nvmap_swap_from_shmem(info->handle);
++	if (err) {
++		mutex_unlock(&info->handle->lock);
++		return ERR_PTR(err);
++	}
++	mutex_unlock(&info->handle->lock);
++
+ 	nvmap_lru_reset(info->handle);
+ 	mutex_lock(&info->maps_lock);
+ 
+@@ -287,6 +329,40 @@
+ 	mutex_unlock(&info->maps_lock);
+ }
+ 
++/*
++ * Drop every cached sgt (and its IOMMU mapping) of @dmabuf.
++ *
++ * unmap_dma_buf only decrements h->pin and keeps the sgt stashed for reuse,
++ * so the IOMMU still maps the pages after the importer has unmapped. They
++ * must be torn down before the pages are freed on swap-out.
++ *
++ * Caller must hold dmabuf->resv and have checked h->pin == 0.
++ */
++int nvmap_dmabuf_empty_sgt_stash(struct dma_buf *dmabuf)
++{
++	struct nvmap_handle_info *info = dmabuf->priv;
++	struct nvmap_handle_sgt *nvmap_sgt;
++	struct nvmap_handle *h;
++
++	WARN_ON(!dmabuf_is_nvmap(dmabuf));
++	h = info->handle;
++	dma_resv_assert_held(dmabuf->resv);
++	if (atomic_read(&h->pin) != 0)
++		return -EBUSY;
++
++	mutex_lock(&info->maps_lock);
++	while (!list_empty(&info->maps)) {
++		nvmap_sgt = list_first_entry(&info->maps,
++					     struct nvmap_handle_sgt,
++					     maps_entry);
++		__nvmap_dmabuf_unmap_dma_buf(nvmap_sgt);
++		list_del(&nvmap_sgt->maps_entry);
++		kmem_cache_free(handle_sgt_cache, nvmap_sgt);
++	}
++	mutex_unlock(&info->maps_lock);
++	return 0;
++}
++
+ static void nvmap_dmabuf_release(struct dma_buf *dmabuf)
+ {
+ 	struct nvmap_handle_info *info = dmabuf->priv;
+@@ -330,7 +406,8 @@
+ 		 */
+ 		list_for_each_entry_safe(src, tmp, &info->handle->pg_ref_h,
+ 			pg_ref) {
+-			list_del(&src->pg_ref);
++			/* Keep pg_ref self-linked so list_empty() works for swap checks. */
++			list_del_init(&src->pg_ref);
+ 			nvmap_handle_put(src);
+ 		}
+ 
+@@ -406,6 +483,12 @@
+ 		return -EPERM;
+ 	}
+ 
++	/*
++	 * TODO(swap): swap in under h->lock before the VMA is set up;
++	 * nvmap_vma_open() walks h->pgalloc.pages. Not implemented yet: mmap of a
++	 * swapped-out handle is not supported.
++	 */
++
+ 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+ 	if (priv == NULL) {
+ 		nvmap_handle_put(h);
+@@ -479,6 +562,15 @@
+        __nvmap_munmap(info->handle, info->handle->vaddr);
+ }
+ 
++/*
++ * nvmap is a dynamic exporter (.pin/.unpin set) so that importers can be
++ * told to move away via move_notify. cache_sgt_mapping is off so the
++ * dma-buf core never keeps an sgt pointing at pages that were swapped out;
++ * nvmap's own sgt stash still avoids remapping on every map.
++ *
++ * Note: static importers are now mapped DMA_BIDIRECTIONAL at attach time,
++ * so attaching a read-only from_va buffer fails with -EACCES at attach.
++ */
+ static struct dma_buf_ops nvmap_dma_buf_ops = {
+ 	.attach		= NVMAP_DMABUF_ATTACH,
+ 	.detach		= nvmap_dmabuf_detach,
+@@ -490,8 +582,10 @@
+ 	.mmap		= nvmap_dmabuf_mmap,
+ 	.vmap		= nvmap_dmabuf_vmap,
+ 	.vunmap		= nvmap_dmabuf_vunmap,
++	.pin		= nvmap_dmabuf_pin,
++	.unpin		= nvmap_dmabuf_unpin,
+ #if defined(NV_DMA_BUF_OPS_HAS_CACHE_SGT_MAPPING)
+-	.cache_sgt_mapping = true,
++	.cache_sgt_mapping = false,
+ #endif
+ };
+ 
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.h
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_dmabuf.h
+@@ -25,6 +25,8 @@
+ 
+ bool dmabuf_is_nvmap(struct dma_buf *dmabuf);
+ 
++int nvmap_dmabuf_empty_sgt_stash(struct dma_buf *dmabuf);
++
+ struct dma_buf *__nvmap_make_dmabuf(struct nvmap_client *client,
+ 					struct nvmap_handle *handle,
+ 					bool ro_buf);
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_handle.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_handle.c
+@@ -462,6 +462,7 @@
+ 
+ 	atomic_set(&h->ref, 1);
+ 	atomic_set(&h->pin, 0);
++	atomic_set(&h->static_count, 0);
+ 	h->owner = client;
+ 	BUG_ON(!h->owner);
+ 	h->orig_size = size;
+@@ -474,6 +475,11 @@
+ 	INIT_LIST_HEAD(&h->dmabuf_priv);
+ 
+ 	INIT_LIST_HEAD(&h->pg_ref_h);
++	/*
++	 * pg_ref is only linked when a sub-handle borrows our pages. Initialise it
++	 * so list_empty() tells whether the pages are lent out (swap check).
++	 */
++	INIT_LIST_HEAD(&h->pg_ref);
+ 	init_waitqueue_head(&h->waitq);
+ 	/*
+ 	 * This takes out 1 ref on the dambuf. This corresponds to the
+@@ -1016,6 +1022,12 @@
+ 	if (!src_h)
+ 		return -EINVAL;
+ 
++	/*
++	 * TODO(swap): swap in src_h under src_h->lock and hold it until pg_ref is
++	 * linked below. Not implemented yet: sub-handles cannot borrow from a
++	 * swapped-out handle.
++	 */
++
+ 	initial_pg_cnt = *pg_cnt;
+ 
+ 	while (src_h_start < src_h_end) {
+@@ -1208,6 +1220,17 @@
+ 
+ 	nr_page = DIV_ROUND_UP(h->size, PAGE_SIZE);
+ 
++	/*
++	 * Freed while swapped out (e.g. process killed): the data only lives in
++	 * the shmem file, dropping it returns shmem and swap space. There are no
++	 * pages and no vaddr to release.
++	 */
++	if (h->swapped_out) {
++		fput(h->shmem);
++		h->shmem = NULL;
++		goto out;
++	}
++
+ 	BUG_ON(h->size & ~PAGE_MASK);
+ 	BUG_ON(!h->pgalloc.pages);
+ 
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_handle.h
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_handle.h
+@@ -83,6 +83,10 @@
+ 	u64 serial_id;
+ 	bool has_hugetlbfs_pages;
+ 	u64 anon_count;
++
++	atomic_t static_count;	/* static (pinned) dma-buf attachments */
++	bool swapped_out;	/* pages moved to @shmem, pgalloc.pages is NULL */
++	struct file *shmem;	/* holds the data while swapped out */
+ };
+ 
+ struct nvmap_handle_info {
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_heap.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_heap.c
+@@ -63,10 +63,13 @@
+ 
+ /*
+  * This function calculates allocatable free memory using following formula:
+- * free_mem = avail mem - cma free
++ * free_mem = avail mem + swap cache - cma free
+  * free_mem = free_mem - (free_mem / 1000);
+  * The CMA memory is not allocatable by NvMap for regular allocations and it
+  * is part of Available memory reported, so subtract it from available memory.
++ * Swap cache is added because pages written back by nvmap swap-out stay
++ * there as clean pages; MemAvailable ignores them, but the page allocator
++ * can reclaim them without I/O.
+  */
+ int system_heap_free_mem(unsigned long *mem_val)
+ {
+@@ -75,6 +78,9 @@
+ 	unsigned long cma_free = 0;
+ 
+ 	available_mem = si_mem_available();
++#ifdef CONFIG_SWAP
++	available_mem += global_node_page_state(NR_SWAPCACHE);
++#endif
+ 	if (available_mem <= 0) {
+ 		*mem_val = 0;
+ 		return 0;
+--- a/nvidia-oot/drivers/video/tegra/nvmap/nvmap_pp.c
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_pp.c
+@@ -68,6 +68,12 @@
+ }
+ #endif /* NVMAP_CONFIG_PAGE_POOL_DEBUG */
+ 
++/* Account pool pages as KReclaimable so MemAvailable reflects them. */
++static inline void nvmap_pp_acct(struct page *page, long nr)
++{
++	mod_node_page_state(page_pgdat(page), NR_KERNEL_MISC_RECLAIMABLE, nr);
++}
++
+ #ifdef CONFIG_ARM64_4K_PAGES
+ static bool nvmap_is_big_page(struct nvmap_page_pool *pool,
+ 			      struct page **pages, int idx, int nr)
+@@ -126,11 +132,13 @@
+ #ifdef CONFIG_ARM64_4K_PAGES
+ 		if (nvmap_is_big_page(pool, pages, ind, pages_to_fill)) {
+ 			list_add_tail(&pages[ind]->lru, &pool->page_list_bp);
++			nvmap_pp_acct(pages[ind], pool->pages_per_big_pg);
+ 			ind += pool->pages_per_big_pg;
+ 			real_nr -= pool->pages_per_big_pg;
+ 			pool->big_page_count += pool->pages_per_big_pg;
+ 		} else {
+ #endif /* CONFIG_ARM64_4K_PAGES */
++			nvmap_pp_acct(pages[ind], 1);
+ 			list_add_tail(&pages[ind++]->lru, &pool->page_list);
+ 			real_nr--;
+ #ifdef CONFIG_ARM64_4K_PAGES
+@@ -169,6 +177,7 @@
+ exit:
+ 	list_del(&page->lru);
+ 	pool->to_zero--;
++	nvmap_pp_acct(page, -1);
+ 	return page;
+ }
+ 
+@@ -196,6 +205,7 @@
+ exit:
+ 	list_del(&page->lru);
+ 	pool->count--;
++	nvmap_pp_acct(page, -1);
+ 	return page;
+ }
+ 
+@@ -225,6 +235,7 @@
+ 	list_del(&page->lru);
+ 	pool->count -= pool->pages_per_big_pg;
+ 	pool->big_page_count -= pool->pages_per_big_pg;
++	nvmap_pp_acct(page, -(long)pool->pages_per_big_pg);
+ 	return page;
+ }
+ #endif /* CONFIG_ARM64_4K_PAGES */
+@@ -512,6 +523,7 @@
+ 			list_add_tail(&pages[i]->lru, &pool->zero_list);
+ 			BUG_ON(pool->to_zero == UINT_MAX);
+ 			pool->to_zero++;
++			nvmap_pp_acct(pages[i], 1);
+ 		}
+ 	}
+ 
+@@ -592,6 +604,9 @@
+ 	return nvmap_page_pool_get_unused_pages();
+ }
+ 
++static u64 nvmap_pp_shrink_calls;	/* number of scan_objects calls */
++static u64 nvmap_pp_shrink_freed;	/* total pages freed by the shrinker */
++
+ static unsigned long nvmap_page_pool_scan_objects(struct shrinker *shrinker,
+ 						  struct shrink_control *sc)
+ {
+@@ -602,6 +617,8 @@
+ 	rt_mutex_lock(&nvmap_dev->pool->lock);
+ 	remaining = nvmap_page_pool_free_pages_locked(
+ 			nvmap_dev->pool, sc->nr_to_scan);
++	nvmap_pp_shrink_calls++;
++	nvmap_pp_shrink_freed += sc->nr_to_scan - remaining;
+ 	rt_mutex_unlock(&nvmap_dev->pool->lock);
+ 
+ 	return (remaining == sc->nr_to_scan) ? \
+@@ -743,6 +760,12 @@
+ 	debugfs_create_u64("total_big_page_allocs",
+ 			   S_IRUGO, pp_root,
+ 			   &nvmap_big_page_allocs);
++	debugfs_create_u64("shrink_calls",
++			   S_IRUGO, pp_root,
++			   &nvmap_pp_shrink_calls);
++	debugfs_create_u64("shrink_freed_pages",
++			   S_IRUGO, pp_root,
++			   &nvmap_pp_shrink_freed);
+ #endif /* CONFIG_ARM64_4K_PAGES */
+ 	debugfs_create_u64("total_page_allocs",
+ 			   S_IRUGO, pp_root,
+--- /dev/null
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_swap.c
+@@ -0,0 +1,528 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * nvmap handle swap-out / swap-in.
++ *
++ * A page-allocated (IOVMM) handle can be moved into a shmem file so the
++ * kernel can write it to swap, and later be brought back on demand.
++ *
++ * Swap-out is split in two phases, driven by nvgpu:
++ *
++ *   nvgpu: freeze VM                    GPU no longer touches the pages
++ *   nvgpu -> nvmap_swap_dynamic_prepare()
++ *              lock resv(s) -> check -> dma_buf_move_notify() -> unlock
++ *   nvgpu: release mappings             clear PTEs, flush TLB, unmap sgt
++ *   nvgpu -> nvmap_swap_dynamic_finish()
++ *              lock resv(s) + h->lock -> re-check -> drop sgt stash
++ *              -> copy to shmem -> free pages -> mark swapped out
++ *              -> unlock -> start writeback
++ *
++ * Swap-in happens lazily in nvmap_swap_from_shmem(), called from the
++ * map_dma_buf path (e.g. when nvgpu thaws the VM).
++ *
++ * Lock order: dma_buf resv (both rw and ro, taken with a ww ctx) -> h->lock.
++ */
++#define pr_fmt(fmt)	"%s: " fmt, __func__
++
++#include <linux/list.h>
++#include <linux/dma-resv.h>
++#include <linux/dma-buf.h>
++#include <linux/mutex.h>
++#include <linux/lockdep.h>
++#include <linux/export.h>
++#include <linux/nvmap.h>
++#include <linux/file.h>
++#include <linux/shmem_fs.h>
++#include <linux/pagemap.h>
++#include <linux/writeback.h>
++#include <linux/swap.h>
++#include <linux/sched.h>
++#include <linux/nvmap.h>
++
++#include "nvmap_dev.h"
++#include "nvmap_alloc.h"
++#include "nvmap_swap.h"
++#include "nvmap_handle.h"
++#include "nvmap_dmabuf.h"
++#include "nvmap_alloc.h"
++#include "nvmap_alloc_int.h"
++
++/*
++ * Decide whether @h can be swapped out right now.
++ *
++ * Caller holds h->lock: CPU map counters are only incremented under it, and
++ * swapped_out is set under it, so no new CPU mapping can sneak in between
++ * the check and the swap-out. static_count is protected by the resv locks,
++ * which prepare/finish also hold.
++ *
++ * Returns 0 if swappable, otherwise a negative errno describing why not.
++ */
++int nvmap_swap_check_handle(struct nvmap_handle *h)
++{
++	int umap_count, kmap_count, static_count;
++	struct nvmap_pgalloc pgalloc;
++	pgalloc = h->pgalloc;
++
++	lockdep_assert_held(&h->lock);
++
++	umap_count = atomic_read(&h->umap_count);
++	kmap_count = atomic_read(&h->kmap_count);
++	static_count = atomic_read(&h->static_count);
++
++	if (h->swapped_out) {
++		pr_debug("h=0x%p size=%zu: already swapped out\n", h, h->size);
++		return -EALREADY;
++	}
++	if (!h->alloc || !h->heap_pgalloc) {
++		pr_debug("h=0x%p size=%zu: not page-allocated (alloc=%d heap_pgalloc=%d)\n",
++			 h, h->size, h->alloc, h->heap_pgalloc);
++		return -EINVAL;
++	}
++	if (h->from_va || h->is_subhandle || h->has_hugetlbfs_pages) {
++		pr_debug("h=0x%p size=%zu: pages not owned (from_va=%d subhandle=%d hugetlbfs=%d)\n",
++			 h, h->size, h->from_va, h->is_subhandle,
++			 h->has_hugetlbfs_pages);
++		return -EINVAL;
++	}
++	if (umap_count > 0 || kmap_count > 0 || h->vaddr) {
++		pr_debug("h=0x%p size=%zu: CPU mapped (umaps=%d kmaps=%d vaddr=%p)\n",
++			 h, h->size, umap_count, kmap_count, h->vaddr);
++		return -EBUSY;
++	}
++	/* Static importers, or pages lent to a sub-handle via pg_ref. */
++	if (static_count != 0 || !list_empty(&h->pg_ref)) {
++		pr_debug("h=0x%p size=%zu: pinned (static_count=%d pg_ref_linked=%d)\n",
++			 h, h->size, static_count, !list_empty(&h->pg_ref));
++		return -EBUSY;
++	}
++	/* Swap-in allocates page by page, so physical contiguity would be lost. */
++	if (pgalloc.contig) {
++		pr_debug("h=0x%p size=%zu: contiguous pages not supported\n",
++			 h, h->size);
++		return -EOPNOTSUPP;
++	}
++	return 0;
++}
++
++/*
++ * A handle can have two dma_bufs (h->dmabuf and h->dmabuf_ro) sharing the
++ * same pages but with separate resv objects, so both must be locked. resv
++ * locks are ww_mutexes; this follows drm_gem_lock_reservations().
++ */
++static int nvmap_swap_lock_reservations(struct dma_resv **objs, int count, struct ww_acquire_ctx *ctx)
++{
++	int contended = -1;
++	int i, j, ret;
++
++	ww_acquire_init(ctx, &reservation_ww_class);
++
++retry:
++	if (contended != -1) {
++		ret = dma_resv_lock_slow_interruptible(objs[contended], ctx);
++		if (ret) {
++			ww_acquire_fini(ctx);
++			return ret;
++		}
++	}
++	for (i = 0 ; i < count ; i++) {
++		if (i == contended)
++			continue;
++
++		ret = dma_resv_lock_interruptible(objs[i], ctx);
++		if (ret) {
++			for (j = 0 ; j < i ; j++)
++				dma_resv_unlock(objs[j]);
++
++			if (contended != -1 && contended >= i)
++				dma_resv_unlock(objs[contended]);
++			if (ret == -EDEADLK) {
++				contended = i;
++				goto retry;
++			}
++			ww_acquire_fini(ctx);
++			return ret;
++		}
++	}
++	ww_acquire_done(ctx);
++	return 0;
++}
++
++static void nvmap_swap_release_reservations(struct dma_resv **objs, int count, struct ww_acquire_ctx *ctx)
++{
++	int i;
++	for (i = 0; i < count; i++)
++		dma_resv_unlock(objs[i]);
++
++	ww_acquire_fini(ctx);
++}
++
++/* State for one "lock all resv of a handle" round; lives on the caller's stack. */
++struct nvmap_swap_resv {
++	struct nvmap_handle *h;
++	struct dma_buf *dmabuf;		/* caller's dma_buf, caller owns the ref */
++	struct dma_buf *other;		/* the sibling dma_buf, ref held by us; may be NULL */
++	struct dma_resv *objs[2];
++	int count;
++	struct ww_acquire_ctx ctx;
++};
++
++/*
++ * Lock every resv of the handle behind @dmabuf (one or two).
++ * On success holds: a handle ref, a ref on the sibling dma_buf (if any) and
++ * all resv locks. On failure holds nothing; do not call nvmap_swap_unlock().
++ */
++static int nvmap_swap_lock(struct nvmap_swap_resv *r, struct dma_buf *dmabuf)
++{
++	struct nvmap_handle_info *info;
++	int err;
++
++	if (!dmabuf_is_nvmap(dmabuf))
++		return -EINVAL;
++
++	info = dmabuf->priv;
++	r->dmabuf = dmabuf;
++	r->h = nvmap_handle_get(info->handle);
++	if (!r->h)
++		return -EINVAL;
++
++	/*
++	 * The sibling may be released concurrently (nvmap_dmabuf_release clears
++	 * the pointer under h->lock), so grab a ref under h->lock. Drop h->lock
++	 * before taking resv to keep the resv -> h->lock order.
++	 */
++	mutex_lock(&r->h->lock);
++	r->other = info->is_ro ? r->h->dmabuf : r->h->dmabuf_ro;
++	if (r->other) {
++#if defined(NV_GET_FILE_RCU_HAS_DOUBLE_PTR_FILE_ARG) /* Linux 6.7 */
++		if (!get_file_rcu(&r->other->file))
++#else
++		if (!get_file_rcu(r->other->file))
++#endif
++			r->other = NULL;	/* being released, treat as absent */
++	}
++	mutex_unlock(&r->h->lock);
++
++	r->count = 0;
++	r->objs[r->count++] = dmabuf->resv;
++	if (r->other)
++		r->objs[r->count++] = r->other->resv;
++
++	err = nvmap_swap_lock_reservations(r->objs, r->count, &r->ctx);
++	if (err) {
++		if (r->other)
++			dma_buf_put(r->other);
++		nvmap_handle_put(r->h);
++		return err;
++	}
++	return 0;
++}
++
++static void nvmap_swap_unlock(struct nvmap_swap_resv *r)
++{
++	nvmap_swap_release_reservations(r->objs, r->count, &r->ctx);
++	if (r->other)
++		dma_buf_put(r->other);
++	nvmap_handle_put(r->h);
++}
++
++/*
++ * Phase 1 of swap-out: if the handle is swappable, ask every dynamic
++ * importer to let go of it via move_notify. The importer (nvgpu) only marks
++ * its mapping in the callback and tears it down afterwards, outside resv.
++ */
++int nvmap_swap_dynamic_prepare(struct dma_buf *dmabuf)
++{
++	struct nvmap_swap_resv r;
++	int err;
++
++	err = nvmap_swap_lock(&r, dmabuf);
++	if (err)
++		return err;
++
++	mutex_lock(&r.h->lock);
++	err = nvmap_swap_check_handle(r.h);
++	mutex_unlock(&r.h->lock);
++	if (err)
++		goto unlock;
++
++	dma_buf_move_notify(r.dmabuf);
++	if (r.other)
++		dma_buf_move_notify(r.other);
++
++	pr_debug("h=0x%p size=%zu: move_notify sent to %d dma_buf(s)\n",
++		 r.h, r.h->size, r.count);
++
++unlock:
++	nvmap_swap_unlock(&r);
++	return err;
++}
++EXPORT_SYMBOL(nvmap_swap_dynamic_prepare);
++
++/*
++ * Copy all pages of @h into a new shmem file (same approach as
++ * ttm_tt_swapout()). Does not modify @h, so on failure dropping the file is
++ * a complete rollback. Peak memory is 2x the handle size during the copy.
++ */
++static struct file *nvmap_swap_to_shmem(struct nvmap_handle *h)
++{
++	struct address_space *swap_space;
++	struct file *swap_storage;
++	struct page *from_page;
++	struct page *to_shmem;
++	pgoff_t nr_page = h->size >> PAGE_SHIFT;
++	gfp_t gfp_mask = __GFP_RETRY_MAYFAIL;
++	pgoff_t i;
++
++	swap_storage = shmem_file_setup("nvmap swap", h->size, 0);
++	if (IS_ERR(swap_storage)) {
++		pr_err("Failed allocating swap storage\n");
++		return swap_storage;
++	}
++	swap_space = swap_storage->f_mapping;
++	gfp_mask |= mapping_gfp_mask(swap_space);
++	for (i = 0; i < nr_page; ++i) {
++		/* nvmap keeps a dirty flag in the low bits of the page pointer. */
++		from_page = nvmap_to_page(h->pgalloc.pages[i]);
++		if (WARN_ON_ONCE(from_page == NULL)) {
++			fput(swap_storage);
++			return ERR_PTR(-EINVAL);
++		}
++
++		to_shmem = shmem_read_mapping_page_gfp(swap_space, i, gfp_mask);
++		if (IS_ERR(to_shmem)) {
++			fput(swap_storage);
++			return ERR_CAST(to_shmem);
++		}
++		/* The GPU wrote the data; drop stale CPU cache lines before reading. */
++		inner_cache_maint(NVMAP_CACHE_OP_INV, page_address(from_page), PAGE_SIZE);
++		copy_highpage(to_shmem, from_page);
++		set_page_dirty(to_shmem);
++		mark_page_accessed(to_shmem);
++		put_page(to_shmem);
++	}
++	return swap_storage;
++}
++
++/*
++ * Only handles that passed nvmap_swap_check_handle() get here, so the pages
++ * are always nvmap-owned (!from_va, !is_subhandle, !hugetlbfs) and are freed
++ * straight back to the buddy allocator, bypassing the nvmap page pool
++ * (pool pages would not show up in MemAvailable).
++ * Does not touch h->pgalloc.pages; the caller clears it.
++ */
++static void nvmap_swap_alloc_free(struct nvmap_handle *h)
++{
++	struct page **pages = h->pgalloc.pages;
++	pgoff_t nr_page = h->size >> PAGE_SHIFT;
++	pgoff_t i;
++
++	for (i = 0; i < nr_page; i++)
++		pages[i] = nvmap_to_page(pages[i]);
++
++	/* Freed pages may be handed to anyone; don't leak the old contents. */
++	for (i = 0; i < nr_page; i++)
++		clear_highpage(pages[i]);
++	nvmap_clean_cache(pages, nr_page);
++
++	for (i = 0; i < nr_page; i++)
++		__free_page(pages[i]);
++
++	nvmap_altfree(pages, nr_page * sizeof(*pages));
++}
++
++/*
++ * Best-effort: push the shmem pages to swap now instead of waiting for
++ * memory pressure (same idea as i915's __shmem_writeback()). for_reclaim
++ * is required for shmem_writepage() to hand pages to swap.
++ *
++ * Written pages stay in the swap cache as clean pages until reclaimed;
++ * MemAvailable does not count them, but reclaiming them needs no I/O.
++ * system_heap_free_mem() adds the swap cache back for that reason.
++ */
++static void nvmap_swap_writeback(struct file *file)
++{
++	struct address_space *mapping = file->f_mapping;
++	struct writeback_control wbc = {
++		.sync_mode = WB_SYNC_NONE,
++		.nr_to_write = SWAP_CLUSTER_MAX,
++		.range_start = 0,
++		.range_end = LLONG_MAX,
++		.for_reclaim = 1,
++	};
++	pgoff_t nr_page = i_size_read(file_inode(file)) >> PAGE_SHIFT;
++	pgoff_t i, submitted = 0;
++
++	for (i = 0; i < nr_page; i++) {
++		struct page *page;
++		int ret;
++
++		page = find_lock_page(mapping, i);
++		if (!page)
++			continue;	/* already reclaimed into swap */
++
++		if (!page_mapped(page) && clear_page_dirty_for_io(page)) {
++			SetPageReclaim(page);
++			ret = mapping->a_ops->writepage(page, &wbc);
++			if (!PageWriteback(page))
++				ClearPageReclaim(page);
++			/* 0: page was unlocked by writepage; otherwise still locked */
++			if (!ret) {
++				submitted++;
++				goto put;
++			}
++		}
++		unlock_page(page);
++put:
++		put_page(page);
++		cond_resched();
++	}
++
++	pr_debug("submitted %lu/%lu pages for swap writeback\n",
++		 (unsigned long)submitted, (unsigned long)nr_page);
++}
++
++/*
++ * Phase 2 of swap-out, called after the importers have released their
++ * mappings. Everything is re-checked under the locks because the state seen
++ * by prepare may be stale.
++ *
++ * h->pin counts live device mappings (both dma_bufs); it must be 0 or the
++ * GPU could still access the pages. The sgt stash is emptied so no IOMMU
++ * mapping to the old pages survives.
++ *
++ * RSS is intentionally left unchanged: nvmap accounts it per handle_ref,
++ * and there is no back-pointer from a handle to all of its refs.
++ *
++ * On error the handle is left intact (pages in place); the importer should
++ * treat the buffer as not swapped and simply remap it on thaw.
++ */
++int nvmap_swap_dynamic_finish(struct dma_buf *dma_buf)
++{
++	struct nvmap_swap_resv r;
++	struct file *file;
++	struct file *wb_file = NULL;
++	int err;
++
++	err = nvmap_swap_lock(&r, dma_buf);
++	if (err)
++		return err;
++
++	mutex_lock(&r.h->lock);
++	err = nvmap_swap_check_handle(r.h);
++	if (err)
++		goto unlock;
++
++	if (atomic_read(&r.h->pin) != 0) {
++		err = -EBUSY;
++		goto unlock;
++	}
++
++	err = nvmap_dmabuf_empty_sgt_stash(dma_buf);
++	if (err)
++		goto unlock;
++	if (r.other) {
++		err = nvmap_dmabuf_empty_sgt_stash(r.other);
++		if (err)
++			goto unlock;
++	}
++
++	file = nvmap_swap_to_shmem(r.h);
++	if (IS_ERR(file)) {
++		err = PTR_ERR(file);
++		goto unlock;
++	}
++
++	nvmap_swap_alloc_free(r.h);
++
++	/* Still under h->lock, so other paths see these three fields consistently. */
++	r.h->pgalloc.pages = NULL;
++	r.h->shmem = file;
++	r.h->swapped_out = true;
++
++	pr_debug("h=0x%p size=%zu: swapped out to shmem\n", r.h, r.h->size);
++
++	/* Keep the file alive for writeback after unlock (swap-in may fput it). */
++	wb_file = get_file(file);
++
++unlock:
++	mutex_unlock(&r.h->lock);
++	nvmap_swap_unlock(&r);
++
++	/* Write back outside the locks so nobody is blocked on disk I/O. */
++	if (wb_file) {
++		nvmap_swap_writeback(wb_file);
++		fput(wb_file);
++	}
++	return err;
++}
++EXPORT_SYMBOL(nvmap_swap_dynamic_finish);
++
++/*
++ * Bring a swapped-out handle back into freshly allocated pages.
++ *
++ * Caller holds h->lock. Idempotent: returns 0 if @h is not swapped out.
++ * On failure the handle stays fully swapped out so the caller can retry.
++ *
++ * Uses __GFP_RETRY_MAYFAIL instead of GFP_NVMAP (__GFP_NORETRY): thaw usually
++ * runs under memory pressure and should reclaim, but fail rather than OOM.
++ */
++int nvmap_swap_from_shmem(struct nvmap_handle *h)
++{
++	struct page **pages;
++	struct address_space *swap_space;
++	struct file *swap_storage;
++	struct page *from_shmem;
++	struct page *to_page;
++	pgoff_t nr_page = h->size >> PAGE_SHIFT;
++	size_t len = nr_page * sizeof(*pages);
++	gfp_t gfp_mask = __GFP_RETRY_MAYFAIL;
++	pgoff_t i, j;
++	int err = 0;
++
++	lockdep_assert_held(&h->lock);
++	if (!h->swapped_out)
++		return 0;
++
++	if (WARN_ON_ONCE(!h->shmem))
++		return -EINVAL;
++
++	swap_storage = h->shmem;
++	swap_space = swap_storage->f_mapping;
++	gfp_mask |= mapping_gfp_mask(swap_space);
++	pages = nvmap_altalloc(len);
++	if (!pages)
++		return -ENOMEM;
++
++	for (i = 0; i < nr_page; i++) {
++		to_page = alloc_page(GFP_HIGHUSER | __GFP_RETRY_MAYFAIL);
++		if (!to_page) {
++			err = -ENOMEM;
++			goto rollback;
++		}
++		pages[i] = to_page;
++		/* Reads the page back from swap if it was written out. */
++		from_shmem = shmem_read_mapping_page_gfp(swap_space, i, gfp_mask);
++		if (IS_ERR(from_shmem)) {
++			i++;
++			err = PTR_ERR(from_shmem);
++			goto rollback;
++		}
++		copy_highpage(to_page, from_shmem);
++		put_page(from_shmem);
++		cond_resched();
++	}
++	/* The GPU reads DRAM directly; flush the copies out of the CPU cache. */
++	nvmap_clean_cache(pages, nr_page);
++
++	h->pgalloc.pages = pages;
++	atomic_set(&h->pgalloc.ndirty, 0);
++	h->swapped_out = false;
++	fput(h->shmem);
++	h->shmem = NULL;
++	return 0;
++
++rollback:
++	for (j = i; j > 0; j--)
++		__free_page(pages[j-1]);
++	nvmap_altfree(pages, len);
++	return err;
++}
+--- /dev/null
++++ b/nvidia-oot/drivers/video/tegra/nvmap/nvmap_swap.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * nvmap handle swap-out / swap-in: interface internal to the nvmap module.
++ * The entry points used by nvgpu are declared in include/linux/nvmap.h.
++ */
++#ifndef __NVMAP_SWAP_H
++#define __NVMAP_SWAP_H
++
++struct nvmap_handle;
++int nvmap_swap_check_handle(struct nvmap_handle *h);
++int nvmap_swap_from_shmem(struct nvmap_handle *h);
++
++#endif /* __NVMAP_SWAP_H */
+--- a/nvidia-oot/include/linux/nvmap.h
++++ b/nvidia-oot/include/linux/nvmap.h
+@@ -16,4 +16,15 @@
+ int nvmap_register_vidmem_carveout(struct device *dma_dev,
+ 		phys_addr_t base, size_t size);
+ 
++/*
++ * Two-phase swap-out of the nvmap handle behind @dma_buf, used by nvgpu:
++ *   prepare: check the handle can be swapped and send move_notify to all
++ *            dynamic importers;
++ *   finish:  after the importers released their mappings, copy the pages
++ *            to shmem and free them.
++ * Both return 0 or a negative errno (-EBUSY, -EINVAL, ...).
++ */
++int nvmap_swap_dynamic_prepare(struct dma_buf *dma_buf);
++int nvmap_swap_dynamic_finish(struct dma_buf *dma_buf);
++
+ #endif /* _LINUX_NVMAP_H */

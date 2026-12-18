@@ -1,0 +1,1266 @@
+--- a/nvgpu/drivers/gpu/nvgpu/Makefile
++++ b/nvgpu/drivers/gpu/nvgpu/Makefile
+@@ -556,6 +556,7 @@
+ 	os/linux/firmware.o \
+ 	os/linux/thread.o \
+ 	os/linux/vm.o \
++	os/linux/vm_swap.o \
+ 	os/linux/intr.o \
+ 	os/linux/sysfs.o \
+ 	os/linux/linux-io.o \
+@@ -601,7 +602,8 @@
+ 	os/linux/debug_multimedia.o \
+ 	os/linux/debug_boot_time.o \
+ 	os/linux/debug_c2c.o \
+-	os/linux/debug_clk_gb20c.o
++	os/linux/debug_clk_gb20c.o \
++	os/linux/debug_swap.o
+ 
+ ifneq ($(CONFIG_NVGPU_EMB_LINUX_PROD_BUILD),y)
+ nvgpu-$(CONFIG_DEBUG_FS) += os/linux/debug_pmu.o
+--- a/nvgpu/drivers/gpu/nvgpu/common/mm/vm.c
++++ b/nvgpu/drivers/gpu/nvgpu/common/mm/vm.c
+@@ -1184,6 +1184,7 @@
+ 	nvgpu_mutex_init(&vm->syncpt_ro_map_lock);
+ 	nvgpu_mutex_init(&vm->gpu_mmio_va_map_lock);
+ 	nvgpu_mutex_init(&vm->update_gmmu_lock);
++	nvgpu_mutex_init(&vm->swap_lock);
+ 
+ 	nvgpu_ref_init(&vm->ref);
+ 	nvgpu_init_list_node(&vm->vm_area_list);
+@@ -1209,6 +1210,7 @@
+ 	nvgpu_mutex_destroy(&vm->update_gmmu_lock);
+ 	nvgpu_mutex_destroy(&vm->syncpt_ro_map_lock);
+ 	nvgpu_mutex_destroy(&vm->gpu_mmio_va_map_lock);
++	nvgpu_mutex_destroy(&vm->swap_lock);
+ #endif
+ clean_up_gpu_vm:
+ 	if (g->ops.mm.vm_as_free_share != NULL) {
+@@ -1365,6 +1367,17 @@
+ 
+ 	nvgpu_mutex_destroy(&vm->syncpt_ro_map_lock);
+ 	nvgpu_mutex_destroy(&vm->gpu_mmio_va_map_lock);
++
++	/*
++	 * The process exited while frozen, so thaw never ran: free the TSG record
++	 * here. Leftover TSG disable counts are reset by the next nvgpu_tsg_open().
++	 */
++	if (vm->swap_tsgs != NULL) {
++		nvgpu_kfree(g, vm->swap_tsgs);
++		vm->swap_tsgs = NULL;
++	}
++	nvgpu_mutex_destroy(&vm->swap_lock);
++
+ 	nvgpu_kfree(g, vm);
+ }
+ 
+@@ -1636,7 +1649,8 @@
+ 		 u32 flags,
+ 		 struct vm_gk20a_mapping_batch *batch,
+ 		 enum nvgpu_aperture aperture,
+-		 struct nvgpu_ctag_buffer_info *binfo_ptr)
++		 struct nvgpu_ctag_buffer_info *binfo_ptr,
++		 u8 *pte_kind_out)
+ {
+ 	struct gk20a *g = gk20a_from_vm(vm);
+ 	int err = 0;
+@@ -1807,6 +1821,7 @@
+ 	}
+ 
+ 	*map_addr_ptr = map_addr;
++	*pte_kind_out = pte_kind;
+ 
+ ret_err:
+ 	return err;
+@@ -2005,6 +2020,7 @@
+ 	struct nvgpu_vm_area *vm_area = NULL;
+ 	int err = 0;
+ 	bool va_allocated = true;
++	u8 pte_kind = 0;
+ 
+ 	/*
+ 	 * The kind used as part of the key for map caching. HW may
+@@ -2063,7 +2079,7 @@
+ 
+ 	err = nvgpu_vm_do_map(vm, os_buf, sgt, &map_addr,
+ 				map_size, phys_offset, rw, flags, batch,
+-				aperture, &binfo);
++				aperture, &binfo, &pte_kind);
+ 	if (err != 0) {
+ 		goto clean_up;
+ 	}
+@@ -2078,6 +2094,10 @@
+ 	mapped_buffer->kind         = map_key_kind;
+ 	mapped_buffer->va_allocated = va_allocated;
+ 	mapped_buffer->vm_area      = vm_area;
++	mapped_buffer->phys_offset  = phys_offset;
++	mapped_buffer->revoked      = false;
++	nvgpu_atomic_set(&mapped_buffer->swap_notified, 0);
++	mapped_buffer->pte_kind     = pte_kind;
+ #ifdef CONFIG_NVGPU_COMPRESSION
+ 	mapped_buffer->ctag_offset  = binfo.ctag_offset;
+ 	mapped_buffer->compr_kind_selected  = binfo.compr_kind_selected;
+--- a/nvgpu/drivers/gpu/nvgpu/include/nvgpu/vm.h
++++ b/nvgpu/drivers/gpu/nvgpu/include/nvgpu/vm.h
+@@ -63,6 +63,8 @@
+ struct nvgpu_sgt;
+ struct gk20a_comptag_allocator;
+ struct nvgpu_channel;
++/* TSG recorded at swap freeze time, see os/linux/vm_swap.h */
++struct nvgpu_vm_swap_tsg;
+ 
+ /*
+  * Defined by each OS. Allows the common VM code do things to the OS specific
+@@ -181,6 +183,26 @@
+ 	 */
+ 	enum nvgpu_aperture aperture;
+ 
++	/* Swap: state needed to revoke and later rebuild this mapping in place. */
++	/* Offset into the buffer where the mapping starts (nvgpu_vm_map() phys_offset). */
++	u64 phys_offset;
++	/*
++	 * Kind actually written to the PTEs. May differ from @kind (the map key
++	 * kind) when comptags were unavailable and the fallback kind was used.
++	 */
++	u8 pte_kind;
++	/*
++	 * PTEs cleared and sgt unmapped (os_priv.sgt is NULL). os_priv.attachment
++	 * is kept for move_notify and for re-mapping on thaw; addr stays reserved.
++	 * Protected by vm->update_gmmu_lock.
++	 */
++	bool revoked;
++	/*
++	 * Set by move_notify, cleared after a successful rebuild. Atomic because
++	 * the callback runs under dmabuf->resv and cannot take update_gmmu_lock.
++	 */
++	nvgpu_atomic_t swap_notified;
++
+ 	/**
+ 	 * Os specific buffer structure.
+ 	 * Separate from the nvgpu_os_buffer struct to clearly distinguish
+@@ -347,6 +369,20 @@
+ 	 */
+ 	struct nvgpu_mutex gpu_mmio_va_map_lock;
+ 
++	/*
++	 * Swap freeze / release / thaw state, all protected by swap_lock.
++	 * Lock order: swap_lock is outermost, before update_gmmu_lock and
++	 * tsg->ch_list_lock.
++	 */
++	struct nvgpu_mutex swap_lock;
++	/** All TSGs of this VM are disabled and preempted. */
++	bool swap_frozen;
++	/** TSGs recorded at freeze time (nvgpu_kzalloc), freed on thaw. */
++	struct nvgpu_vm_swap_tsg *swap_tsgs;
++	/** Number of entries in swap_tsgs. */
++	u32 swap_num_tsgs;
++	/** Total size of currently revoked mappings, shown in debugfs. */
++	u64 swap_revoked_bytes;
+ };
+ 
+ /*
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/debug.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/debug.c
+@@ -22,6 +22,7 @@
+ #include "debug_boot_time.h"
+ #include "debug_c2c.h"
+ #include "debug_clk_gb20c.h"
++#include "debug_swap.h"
+ #include "os_linux.h"
+ #include "platform_gk20a.h"
+ 
+@@ -883,6 +884,7 @@
+ 	nvgpu_hal_debugfs_init(g);
+ 	gk20a_fifo_debugfs_init(g);
+ 	gk20a_sched_debugfs_init(g);
++	nvgpu_swap_debugfs_init(g);
+ #ifdef CONFIG_NVGPU_TRACK_MEM_USAGE
+ 	nvgpu_kmem_debugfs_init(g);
+ #endif
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_priv.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_priv.c
+@@ -36,6 +36,7 @@
+ #include "dmabuf_priv.h"
+ #include "os_linux.h"
+ #include "dmabuf_vidmem.h"
++#include "vm_swap.h"
+ 
+ #ifdef CONFIG_NVGPU_COMPRESSION
+ void gk20a_mm_delete_priv(struct gk20a_dmabuf_priv *priv);
+@@ -213,6 +214,61 @@
+ 	dma_buf_detach(dmabuf, attachment);
+ }
+ 
++/*
++ * Map a dma_buf for a GPU VM mapping. Read-write mappings use a dynamic
++ * attachment so nvmap can ask us to release them (move_notify) for swap;
++ * read-only mappings keep the static path.
++ */
++struct sg_table *nvgpu_mm_pin_dynamic(struct device *dev,
++			struct dma_buf *dmabuf,
++			struct dma_buf_attachment **attachment,
++			enum dma_data_direction direction)
++{
++	struct gk20a *g = get_gk20a(dev);
++	struct dma_buf_attachment *attach = NULL;
++	struct sg_table *sgt = NULL;
++
++	if (direction != DMA_BIDIRECTIONAL)
++		return nvgpu_mm_pin(dev, dmabuf, attachment, direction);
++
++	attach = dma_buf_dynamic_attach(dmabuf, dev, &nvgpu_vm_swap_attach_ops, NULL);
++	if (IS_ERR(attach)) {
++		nvgpu_err(g, "Failed to attach dma_buf (err = %ld)!",
++				PTR_ERR(attach));
++		return ERR_CAST(attach);
++	}
++
++	sgt = dma_buf_map_attachment_unlocked(attach, direction);
++	if (IS_ERR(sgt)) {
++		dma_buf_detach(dmabuf, attach);
++		nvgpu_err(g, "Failed to map attachment (err = %ld)!",
++				PTR_ERR(sgt));
++		return ERR_CAST(sgt);
++	}
++
++	*attachment = attach;
++	return sgt;
++}
++
++/* Counterpart of nvgpu_mm_pin_dynamic(). @sgt is NULL for a released mapping. */
++void nvgpu_mm_unpin_dynamic(struct device *dev,
++		struct dma_buf *dmabuf,
++		struct dma_buf_attachment *attachment,
++		struct sg_table *sgt,
++		enum dma_data_direction direction)
++{
++	if (attachment->importer_ops != &nvgpu_vm_swap_attach_ops) {
++		nvgpu_mm_unpin(dev, dmabuf, attachment, sgt);
++		return;
++	}
++
++	if(sgt)
++		dma_buf_unmap_attachment_unlocked(attachment, sgt, direction);
++
++	dma_buf_detach(dmabuf, attachment);
++	return;
++}
++
+ /* This function must be called after acquiring the global level
+  * dmabuf_priv_list_lock.
+  */
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_priv.h
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/dmabuf_priv.h
+@@ -12,6 +12,7 @@
+ #include <nvgpu/lock.h>
+ #include <nvgpu/gmmu.h>
+ #include <nvgpu/user_fence.h>
++#include <nvgpu/vm.h>
+ 
+ struct sg_table;
+ struct dma_buf;
+@@ -47,6 +48,13 @@
+ 	struct nvgpu_user_fence fence;
+ };
+ 
++static inline enum dma_data_direction
++nvgpu_mapped_buf_dir(struct nvgpu_mapped_buf *mb)
++{
++	return mb->rw_flag == gk20a_mem_flag_read_only ?
++		DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
++}
++
+ static inline struct gk20a_buffer_state *
+ gk20a_buffer_state_from_list(struct nvgpu_list_node *node)
+ {
+@@ -104,6 +112,18 @@
+ 		struct dma_buf_attachment *attachment,
+ 		struct sg_table *sgt);
+ 
++/* attach / detach for GPU VM mappings, dynamic for read-write buffers. */
++struct sg_table *nvgpu_mm_pin_dynamic(struct device *dev,
++			struct dma_buf *dmabuf,
++			struct dma_buf_attachment **attachment,
++			enum dma_data_direction direction);
++
++void nvgpu_mm_unpin_dynamic(struct device *dev,
++		struct dma_buf *dmabuf,
++		struct dma_buf_attachment *attachment,
++		struct sg_table *sgt,
++		enum dma_data_direction direction);
++
+ #ifdef CONFIG_NVGPU_COMPRESSION
+ void gk20a_mm_delete_priv(struct gk20a_dmabuf_priv *priv);
+ 
+--- a/nvgpu/drivers/gpu/nvgpu/os/linux/vm.c
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/vm.c
+@@ -4,6 +4,7 @@
+ #include <linux/dma-buf.h>
+ #include <linux/dma-direction.h>
+ #include <linux/scatterlist.h>
++#include <linux/dma-resv.h>
+ #include <uapi/linux/nvgpu.h>
+ 
+ #include <nvgpu/log.h>
+@@ -26,6 +27,7 @@
+ #include "os_linux.h"
+ #include "dmabuf_priv.h"
+ #include "dmabuf_vidmem.h"
++#include "vm_swap.h"
+ 
+ #define dev_from_vm(vm) dev_from_gk20a(vm->mm->g)
+ 
+@@ -208,9 +210,9 @@
+ 	 * the dmabuf doesn't support drvdata, prior SGT is unpinned as the
+ 	 * new SGT was pinned at the beginning of the current map call.
+ 	 */
+-	nvgpu_mm_unpin(os_buf->dev, os_buf->dmabuf,
++	nvgpu_mm_unpin_dynamic(os_buf->dev, os_buf->dmabuf,
+ 		       mapped_buffer->os_priv.attachment,
+-		       mapped_buffer->os_priv.sgt);
++		       mapped_buffer->os_priv.sgt, nvgpu_mapped_buf_dir(mapped_buffer));
+ 	dma_buf_put(os_buf->dmabuf);
+ 
+ 	return mapped_buffer;
+@@ -280,11 +282,12 @@
+ 			  dmabuf->file->f_mode);
+ 		return err;
+ 	}
++	enum dma_data_direction dir =
++		((buffer_rw_mode == gk20a_mem_flag_read_only) ||
++		 (map_access_requested == NVGPU_VM_MAP_ACCESS_READ_ONLY)) ?
++			DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
+ 
+-	sgt = nvgpu_mm_pin(dev, dmabuf, &attachment,
+-			   (buffer_rw_mode == gk20a_mem_flag_read_only) ||
+-			   (map_access_requested == NVGPU_VM_MAP_ACCESS_READ_ONLY) ?
+-				DMA_TO_DEVICE : DMA_BIDIRECTIONAL);
++	sgt = nvgpu_mm_pin_dynamic(dev, dmabuf, &attachment, dir);
+ 	if (IS_ERR(sgt)) {
+ 		nvgpu_warn(g, "Failed to pin dma_buf!");
+ 		return PTR_ERR(sgt);
+@@ -349,11 +352,21 @@
+ 	mapped_buffer->os_priv.attachment = attachment;
+ 	mapped_buffer->os_priv.sgt    = sgt;
+ 
++	/*
++	 * Let move_notify find the mapping from the attachment. Done here so both
++	 * new and reused mappings are covered; resv makes the callback see it.
++	 */
++	if (attachment->importer_ops == &nvgpu_vm_swap_attach_ops) {
++		dma_resv_lock(dmabuf->resv, NULL);
++		attachment->importer_priv = mapped_buffer;
++		dma_resv_unlock(dmabuf->resv);
++	}
++
+ 	*gpu_va = mapped_buffer->addr;
+ 	return 0;
+ 
+ clean_up:
+-	nvgpu_mm_unpin(dev, dmabuf, attachment, sgt);
++	nvgpu_mm_unpin_dynamic(dev, dmabuf, attachment, sgt, dir);
+ 
+ 	return err;
+ }
+@@ -442,6 +455,15 @@
+ 		return err;
+ 	}
+ 
++	/* No new mappings while the VM is frozen for swap. */
++	nvgpu_mutex_acquire(&vm->swap_lock);
++
++	if (vm->swap_frozen) {
++		nvgpu_mutex_release(&vm->swap_lock);
++		dma_buf_put(dmabuf);
++		return -EBUSY;
++	}
++
+ 	err = nvgpu_vm_map_linux(vm, dmabuf, *map_addr, map_access,
+ 				 core_flags,
+ 				 page_size,
+@@ -456,6 +478,8 @@
+ 	else
+ 		dma_buf_put(dmabuf);
+ 
++	nvgpu_mutex_release(&vm->swap_lock);
++
+ 	return err;
+ }
+ 
+@@ -488,6 +512,12 @@
+ 
+ 	nvgpu_assert(mapped_buffer->addr == map_address);
+ 
++	/* A revoked mapping has no PTEs to modify. */
++	if (mapped_buffer->revoked) {
++		ret = -EBUSY;
++		goto out;
++	}
++
+ 	pgsz_idx = mapped_buffer->pgsz_idx;
+ 	page_size = vm->gmmu_page_sizes[pgsz_idx];
+ 
+@@ -603,9 +633,13 @@
+ {
+ 	struct vm_gk20a *vm = mapped_buffer->vm;
+ 
+-	nvgpu_mm_unpin(dev_from_vm(vm), mapped_buffer->os_priv.dmabuf,
++	/*
++	 * A released mapping has a NULL sgt but still an attachment;
++	 * nvgpu_mm_unpin_dynamic() then only detaches.
++	 */
++	nvgpu_mm_unpin_dynamic(dev_from_vm(vm), mapped_buffer->os_priv.dmabuf,
+ 			mapped_buffer->os_priv.attachment,
+-			mapped_buffer->os_priv.sgt);
++			mapped_buffer->os_priv.sgt, nvgpu_mapped_buf_dir(mapped_buffer));
+ 
+ 	dma_buf_put(mapped_buffer->os_priv.dmabuf);
+ }
+--- /dev/null
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/vm_swap.c
+@@ -0,0 +1,563 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Freeze / release / evict / thaw the GPU mappings of one VM.
++ *
++ * Flow:
++ *   freeze  disable + preempt every TSG of the VM, check they are idle.
++ *   evict   for each large mapping: nvmap prepare (move_notify), then
++ *           release the notified mappings (clear PTEs, flush TLB, unmap the
++ *           sgt but keep the attachment), then nvmap finish (copy the pages
++ *           to shmem and free them).
++ *   release like evict but only clears PTEs and unmaps, pages stay put
++ *           (debug aid to tell nvgpu problems from nvmap problems).
++ *   thaw    re-map each revoked attachment (nvmap swaps in on demand),
++ *           rebuild the PTEs at the original GPU VA, re-enable the TSGs.
++ *
++ * Lock order (see swap_lock in include/nvgpu/vm.h):
++ *   vm->swap_lock -> vm->update_gmmu_lock -> dmabuf->resv
++ *   vm->swap_lock -> tsg->ch_list_lock (inside nvgpu_tsg_disable/enable)
++ *   update_gmmu_lock and ch_list_lock are never held together.
++ *   move_notify runs under resv, so it must not take swap_lock or
++ *   update_gmmu_lock.
++ *
++ * Callers (other than move_notify) must hold gk20a_busy(g).
++ */
++
++#include <linux/dma-buf.h>
++#include <linux/dma-direction.h>
++#include <linux/scatterlist.h>
++#include <linux/nvmap.h>
++
++#include <nvgpu/gk20a.h>
++#include <nvgpu/vm.h>
++#include <nvgpu/gmmu.h>
++#include <nvgpu/kmem.h>
++#include <nvgpu/lock.h>
++#include <nvgpu/rwsem.h>
++#include <nvgpu/list.h>
++#include <nvgpu/nvgpu_mem.h>
++#include <nvgpu/rbtree.h>
++#include <nvgpu/channel.h>
++#include <nvgpu/tsg.h>
++#include <nvgpu/runlist.h>
++#include <nvgpu/fifo.h>
++#include <nvgpu/nvgpu_sgt.h>
++#include <nvgpu/linux/vm.h>
++#include <nvgpu/vm_area.h>
++#include <nvgpu/linux/nvgpu_mem.h>
++
++#include "os_linux.h"
++#include "dmabuf_priv.h"
++#include "vm_swap.h"
++
++/*
++ * Called by nvmap via dma_buf_move_notify() with the dma_buf resv held.
++ * It cannot refuse and cannot take nvgpu locks, so it only marks the
++ * mapping; the actual teardown happens later in vm_swap_release_locked().
++ * The VM must already be frozen, otherwise the GPU could still be using it.
++ */
++static void nvgpu_vm_swap_move_notify(struct dma_buf_attachment *attach)
++{
++	struct nvgpu_mapped_buf *mb = attach->importer_priv;
++	struct vm_gk20a *vm;
++	struct gk20a *g;
++
++	if (mb == NULL)
++		return;
++	vm = mb->vm;
++	g = gk20a_from_vm(vm);
++
++	if (WARN_ON_ONCE(!READ_ONCE(vm->swap_frozen))) {
++		nvgpu_err(g, "vm %p is not frozen", vm);
++	}
++	nvgpu_atomic_set(&mb->swap_notified, 1);
++}
++
++/* Also used to recognise our dynamic attachments (importer_ops). */
++const struct dma_buf_attach_ops nvgpu_vm_swap_attach_ops = {
++	.allow_peer2peer = false,
++	.move_notify = nvgpu_vm_swap_move_notify,
++};
++
++/*
++ * Find the VM of the first channel owned by @tgid and take a reference.
++ * Known limitation: a process with several VMs only gets its first one.
++ */
++struct vm_gk20a *nvgpu_vm_swap_find_vm_by_tgid(struct gk20a *g, pid_t tgid)
++{
++	for (u32 chid = 0; chid < g->fifo.num_channels; chid++) {
++		struct nvgpu_channel *ch = nvgpu_channel_from_id(g, chid);
++		struct vm_gk20a *vm;
++
++		if (ch == NULL)
++			continue;
++
++		if (ch->tgid == tgid && ch->vm != NULL) {
++			vm = ch->vm;
++			nvgpu_vm_get(vm);
++			nvgpu_channel_put(ch);
++			return vm;
++		}
++		nvgpu_channel_put(ch);
++	}
++	return NULL;
++}
++
++/*
++ * Collect the distinct TSGs whose channels use @vm. Allocated with
++ * nvgpu_kzalloc because nvgpu_vm_remove() frees a leftover array.
++ * Known limitation: channels created after the freeze are not frozen.
++ */
++static int vm_swap_collect_tsgs(struct vm_gk20a *vm,
++		struct nvgpu_vm_swap_tsg **out, u32 *num_out)
++{
++	struct gk20a *g = gk20a_from_vm(vm);
++	struct nvgpu_vm_swap_tsg *tsgs;
++	u32 num = 0;
++
++	tsgs = nvgpu_kzalloc(g, sizeof(*tsgs) * g->fifo.num_channels);
++	if (tsgs == NULL)
++		return -ENOMEM;
++
++	for (u32 chid = 0; chid < g->fifo.num_channels; chid++) {
++		struct nvgpu_channel *ch = nvgpu_channel_from_id(g, chid);
++		struct nvgpu_tsg *tsg;
++
++		if (ch == NULL)
++			continue;
++		if (ch->vm != vm) {
++			nvgpu_channel_put(ch);
++			continue;
++		}
++		tsg = nvgpu_tsg_from_ch(ch);
++		if (tsg == NULL) {
++			nvgpu_channel_put(ch);
++			continue;
++		}
++
++		bool found = false;
++		for (u32 i = 0; i < num; i++) {
++			if (tsgs[i].tsgid == tsg->tsgid) {
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			tsgs[num].tsgid = tsg->tsgid;
++			tsgs[num].tgid  = tsg->tgid;
++			num++;
++		}
++
++		nvgpu_channel_put(ch);
++	}
++	if (num == 0) {
++		nvgpu_kfree(g, tsgs);
++		return -ENOENT;
++	}
++
++	*out = tsgs;
++	*num_out = num;
++	return 0;
++}
++
++/*
++ * After disable + preempt a channel may still have queued GPFIFO work
++ * (busy/next/pending_acquire); such a TSG is not idle.
++ */
++static bool vm_swap_tsg_is_idle(struct gk20a *g,
++		struct nvgpu_tsg *tsg)
++{
++	struct nvgpu_channel *ch = NULL;
++	struct nvgpu_channel_hw_state state;
++	bool idle = true;
++
++	nvgpu_rwsem_down_read(&tsg->ch_list_lock);
++	nvgpu_list_for_each_entry(ch, &tsg->ch_list, nvgpu_channel, ch_entry) {
++		g->ops.channel.read_state(g, ch->runlist->id, ch->chid, &state);
++
++		if (state.busy || state.next || state.pending_acquire) {
++			idle = false;
++		}
++	}
++	nvgpu_rwsem_up_read(&tsg->ch_list_lock);
++
++	return idle;
++}
++
++/*
++ * Re-enable the TSGs recorded at freeze time and drop the record.
++ * Caller holds swap_lock, not update_gmmu_lock.
++ *
++ * A TSG that was freed (and maybe reused by another process) while frozen
++ * is skipped: its disable count is reset on the next nvgpu_tsg_open(), and
++ * enabling it here would decrement someone else's count.
++ */
++static void vm_swap_enable_tsgs(struct vm_gk20a *vm)
++{
++	struct nvgpu_tsg *tsg;
++	struct gk20a *g = gk20a_from_vm(vm);
++
++	for (u32 i = 0; i < vm->swap_num_tsgs; i++) {
++		tsg = nvgpu_tsg_check_and_get_from_id(g, vm->swap_tsgs[i].tsgid);
++		if (tsg == NULL)
++			continue;
++
++		if (tsg->in_use && tsg->tgid == vm->swap_tsgs[i].tgid)
++			nvgpu_tsg_enable(tsg);
++	}
++
++	nvgpu_kfree(g, vm->swap_tsgs);
++	vm->swap_tsgs = NULL;
++	vm->swap_num_tsgs = 0;
++}
++
++/*
++ * Stop the GPU from touching @vm: disable and preempt every TSG, then make
++ * sure all of them are idle. On any failure everything is re-enabled.
++ * swap_frozen is written with WRITE_ONCE because move_notify reads it
++ * without swap_lock.
++ */
++int nvgpu_vm_swap_freeze(struct vm_gk20a *vm)
++{
++	struct gk20a *g = gk20a_from_vm(vm);
++	struct nvgpu_vm_swap_tsg *tsgs;
++	struct nvgpu_tsg *tsg;
++	u32 num_tsgs;
++	int err;
++
++	nvgpu_mutex_acquire(&vm->swap_lock);
++
++	if (vm->swap_frozen) {
++		err = -EALREADY;
++		goto out;
++	}
++
++	err = vm_swap_collect_tsgs(vm, &tsgs, &num_tsgs);
++	if (err)
++		goto out;
++
++	vm->swap_tsgs = tsgs;
++	vm->swap_num_tsgs = 0;
++
++	for (u32 i = 0; i < num_tsgs; i++) {
++		tsg = nvgpu_tsg_check_and_get_from_id(g, tsgs[i].tsgid);
++		if (tsg == NULL)
++			continue;
++
++		nvgpu_tsg_disable(tsg);
++		vm->swap_num_tsgs = i + 1;
++		err = nvgpu_tsg_preempt(g, tsg);
++		if (err)
++			goto rollback;
++	}
++	for (u32 i = 0; i < num_tsgs; i++) {
++		tsg = nvgpu_tsg_check_and_get_from_id(g, tsgs[i].tsgid);
++
++		if (tsg != NULL && !vm_swap_tsg_is_idle(g, tsg)) {
++			err = -EBUSY;
++			goto rollback;
++		}
++	}
++
++	WRITE_ONCE(vm->swap_frozen, true);
++	goto out;
++rollback:
++	vm_swap_enable_tsgs(vm);
++out:
++	nvgpu_mutex_release(&vm->swap_lock);
++	return err;
++}
++
++/*
++ * A mapping can be released if it is large enough, backed by sysmem, not
++ * compressed (comptags are tied to physical pages) and uses our dynamic
++ * attachment (static attachments never receive move_notify).
++ */
++static bool vm_swap_mapping_is_candidate(
++		struct nvgpu_mapped_buf *mb, u64 min_size)
++{
++	bool candidate = false;
++
++	candidate = ((!mb->revoked) &&
++		     (mb->size >= min_size) &&
++		     nvgpu_aperture_is_sysmem(mb->aperture) &&
++		     (mb->os_priv.attachment != NULL) &&
++		     (mb->os_priv.attachment->importer_ops ==
++				&nvgpu_vm_swap_attach_ops));
++
++#ifdef CONFIG_NVGPU_COMPRESSION
++	candidate = candidate && (!mb->compr_kind_selected);
++#endif
++
++	return candidate;
++}
++
++/*
++ * Clear the PTEs of @mb (keeping its VA reserved) and unmap its sgt, but
++ * keep the attachment so nvmap can notify it and thaw can re-map it.
++ * PTEs are cleared before the sgt is unmapped so the GPU page table never
++ * points at unmapped memory. The TLB is only flushed when @batch finishes,
++ * so pages must not be freed before vm_swap_release_locked() returns.
++ * Caller holds update_gmmu_lock.
++ */
++static int vm_swap_release_one(struct vm_gk20a *vm,
++		struct nvgpu_mapped_buf *mb,
++		struct vm_gk20a_mapping_batch *batch)
++{
++	struct gk20a *g = gk20a_from_vm(vm);
++	int err = 0;
++	enum dma_data_direction dir = nvgpu_mapped_buf_dir(mb);
++
++	err = g->ops.mm.gmmu.unmap(vm,
++			     mb->addr,
++			     mb->size,
++			     mb->pgsz_idx,
++			     false,
++			     gk20a_mem_flag_none,
++			     (mb->vm_area != NULL) ?
++			     mb->vm_area->sparse : false,
++			     batch);
++	if(err != 0)
++		return err;
++
++	dma_buf_unmap_attachment_unlocked(mb->os_priv.attachment,
++					  mb->os_priv.sgt, dir);
++	mb->os_priv.sgt = NULL;
++	mb->revoked = true;
++	vm->swap_revoked_bytes += mb->size;
++	return err;
++}
++
++/*
++ * Release every candidate mapping (only notified ones if @only_notified).
++ * The TLB is invalidated before returning, so nvmap may free the pages
++ * afterwards. On error, mappings already released stay revoked for thaw.
++ *
++ * Caller must hold vm->swap_lock and the VM must be frozen.
++ * Returns the number of released mappings, or a negative error code.
++ */
++static int vm_swap_release_locked(struct vm_gk20a *vm, u64 min_size,
++		bool only_notified)
++{
++	struct vm_gk20a_mapping_batch batch;
++	struct nvgpu_mapped_buf *mb;
++	struct nvgpu_rbtree_node *node;
++	int err = 0;
++	int nums_released = 0;
++
++	if (WARN_ON(!vm->swap_frozen))
++		return -EINVAL;
++
++	nvgpu_mutex_acquire(&vm->update_gmmu_lock);
++
++	nvgpu_vm_mapping_batch_start(&batch);
++	nvgpu_rbtree_enum_start(0, &node, vm->mapped_buffers);
++	while (node != NULL) {
++		mb = mapped_buffer_from_rbtree_node(node);
++
++		if (vm_swap_mapping_is_candidate(mb, min_size) &&
++		    (!only_notified ||
++		     nvgpu_atomic_read(&mb->swap_notified) == 1)) {
++			err = vm_swap_release_one(vm, mb, &batch);
++			if (err != 0)
++				break;
++			nums_released++;
++		}
++		nvgpu_rbtree_enum_next(&node, node);
++	}
++	nvgpu_vm_mapping_batch_finish_locked(vm, &batch);
++	nvgpu_mutex_release(&vm->update_gmmu_lock);
++	return err != 0 ? err : nums_released;
++}
++
++int nvgpu_vm_swap_release(struct vm_gk20a *vm, u64 min_size)
++{
++	int ret;
++
++	nvgpu_mutex_acquire(&vm->swap_lock);
++
++	if (!vm->swap_frozen) {
++		nvgpu_mutex_release(&vm->swap_lock);
++		return -EINVAL;
++	}
++
++	ret = vm_swap_release_locked(vm, min_size, false);
++
++	nvgpu_mutex_release(&vm->swap_lock);
++	return ret;
++}
++
++/*
++ * Re-map the kept attachment and rebuild the PTEs at the original VA.
++ * The direction must match the original mapping, since nvmap looks up its
++ * sgt stash by (device, direction). Mapping the attachment makes nvmap swap
++ * the pages back in if needed. Compressed mappings were never released, so
++ * ctag_offset is 0. batch is NULL: flush the TLB for each mapping.
++ * Caller holds update_gmmu_lock.
++ */
++static int vm_swap_rebuild_one(struct vm_gk20a *vm,
++		struct nvgpu_mapped_buf *mb)
++{
++	enum dma_data_direction dir;
++	struct sg_table *sgt;
++	struct nvgpu_sgt *nvgpu_sgt;
++	struct gk20a *g;
++	u64 addr;
++
++	g = gk20a_from_vm(vm);
++	dir = (mb->rw_flag == gk20a_mem_flag_read_only) ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
++	sgt = dma_buf_map_attachment_unlocked(mb->os_priv.attachment, dir);
++	if(IS_ERR(sgt))
++		return PTR_ERR(sgt);
++
++	nvgpu_sgt = nvgpu_linux_sgt_create(g, sgt);
++	if(nvgpu_sgt == NULL) {
++		dma_buf_unmap_attachment_unlocked(mb->os_priv.attachment, sgt, dir);
++		return -ENOMEM;
++	}
++	addr = g->ops.mm.gmmu.map(vm, mb->addr, nvgpu_sgt, mb->phys_offset, mb->size,
++			mb->pgsz_idx, mb->pte_kind, 0, mb->flags, mb->rw_flag,
++				false, false, false, NULL, mb->aperture);
++	nvgpu_sgt_free(g, nvgpu_sgt);
++	if(addr != mb->addr) {
++		dma_buf_unmap_attachment_unlocked(mb->os_priv.attachment, sgt, dir);
++		return -ENOMEM;
++	}
++
++	mb->os_priv.sgt = sgt;
++	mb->revoked = false;
++	nvgpu_atomic_set(&mb->swap_notified, 0);
++	vm->swap_revoked_bytes -= mb->size;
++	return 0;
++}
++
++/*
++ * Rebuild every revoked mapping, then re-enable the TSGs. If any rebuild
++ * fails the VM stays frozen: the TSGs must never run while a PTE is empty.
++ */
++int nvgpu_vm_swap_thaw(struct vm_gk20a *vm)
++{
++	struct nvgpu_rbtree_node *node;
++	struct nvgpu_mapped_buf *mb;
++	int err = 0;
++
++	nvgpu_mutex_acquire(&vm->swap_lock);
++
++	if (!vm->swap_frozen) {
++		nvgpu_mutex_release(&vm->swap_lock);
++		return -EINVAL;
++	}
++
++	nvgpu_mutex_acquire(&vm->update_gmmu_lock);
++
++	nvgpu_rbtree_enum_start(0, &node, vm->mapped_buffers);
++	while (node != NULL) {
++		mb = mapped_buffer_from_rbtree_node(node);
++		if (mb->revoked) {
++			err = vm_swap_rebuild_one(vm, mb);
++			if (err != 0){
++				nvgpu_mutex_release(&vm->update_gmmu_lock);
++				nvgpu_mutex_release(&vm->swap_lock);
++				return err;
++			}
++		}
++		nvgpu_rbtree_enum_next(&node, node);
++	}
++	nvgpu_mutex_release(&vm->update_gmmu_lock);
++	vm_swap_enable_tsgs(vm);
++	WRITE_ONCE(vm->swap_frozen, false);
++	nvgpu_mutex_release(&vm->swap_lock);
++	return 0;
++}
++
++/*
++ * Swap out the large buffers of a frozen VM. swap_lock is held throughout
++ * so nobody can thaw the VM between the phases.
++ *
++ *   1. notify:  nvmap prepare for each candidate; buffers nvmap refuses
++ *               (CPU mapped, pinned, ...) are skipped and not released.
++ *   2. release: release the notified mappings; the TLB is flushed once,
++ *               which must happen before any page is freed.
++ *   3. evict:   nvmap finish for each revoked + notified mapping. -EALREADY
++ *               means another mapping of the same dma_buf already swapped
++ *               it; other errors leave the pages in place for thaw.
++ *
++ * update_gmmu_lock is dropped between phases (phase 2 takes it itself), so
++ * each phase walks the tree from scratch. Calling nvmap with
++ * update_gmmu_lock held follows update_gmmu_lock -> resv -> h->lock.
++ *
++ * Returns the number of swapped-out buffers (bytes would overflow int),
++ * or a negative error code.
++ */
++int nvgpu_vm_swap_evict(struct vm_gk20a *vm, u64 min_size)
++{
++	struct nvgpu_mapped_buf *mb;
++	struct nvgpu_rbtree_node *node;
++	struct gk20a *g;
++	int err = 0;
++	int nr_evicted = 0;
++	u64 bytes_evicted = 0;
++
++	g = gk20a_from_vm(vm);
++	nvgpu_mutex_acquire(&vm->swap_lock);
++
++	if (!vm->swap_frozen) {
++		nvgpu_mutex_release(&vm->swap_lock);
++		return -EINVAL;
++	}
++
++	/* Phase 1: ask nvmap to notify importers; failures just skip the buffer. */
++	nvgpu_mutex_acquire(&vm->update_gmmu_lock);
++	nvgpu_rbtree_enum_start(0, &node, vm->mapped_buffers);
++	while (node != NULL) {
++		mb = mapped_buffer_from_rbtree_node(node);
++
++		if (vm_swap_mapping_is_candidate(mb, min_size)) {
++			struct dma_buf *dmabuf = mb->os_priv.dmabuf;
++
++			err = nvmap_swap_dynamic_prepare(dmabuf);
++			if (err != 0)
++				nvgpu_info(g, "swap: skip gva=0x%llx size=%llu dmabuf=%p: prepare failed %d",
++					   mb->addr, mb->size, dmabuf, err);
++		}
++		nvgpu_rbtree_enum_next(&node, node);
++	}
++	nvgpu_mutex_release(&vm->update_gmmu_lock);
++
++	/* Phase 2: release notified mappings; TLB is invalidated before it returns. */
++	err = vm_swap_release_locked(vm, min_size, true);
++	if (err < 0) {
++		nvgpu_err(g, "swap: release failed %d, leaving revoked mappings for thaw", err);
++		goto out_unlock;
++	}
++
++	/* Phase 3: let nvmap copy pages to shmem and free them. */
++	nvgpu_mutex_acquire(&vm->update_gmmu_lock);
++	nvgpu_rbtree_enum_start(0, &node, vm->mapped_buffers);
++	while (node != NULL) {
++		mb = mapped_buffer_from_rbtree_node(node);
++
++		if (mb->revoked && nvgpu_atomic_read(&mb->swap_notified) == 1) {
++			struct dma_buf *dmabuf = mb->os_priv.dmabuf;
++			int ret;
++
++			ret = nvmap_swap_dynamic_finish(dmabuf);
++			if (ret == 0) {
++				nr_evicted++;
++				bytes_evicted += (u64)dmabuf->size;
++			} else if (ret != -EALREADY) {
++				nvgpu_info(g, "swap: finish failed gva=0x%llx size=%llu dmabuf=%p: %d",
++					   mb->addr, mb->size, dmabuf, ret);
++			}
++		}
++		nvgpu_rbtree_enum_next(&node, node);
++	}
++	nvgpu_mutex_release(&vm->update_gmmu_lock);
++
++	nvgpu_info(g, "swap: evicted %d buffer(s), %llu MiB",
++		   nr_evicted, bytes_evicted >> 20);
++	err = nr_evicted;
++out_unlock:
++	nvgpu_mutex_release(&vm->swap_lock);
++	return err;
++}
+--- /dev/null
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/vm_swap.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Freeze / release / evict / thaw the GPU mappings of one VM.
++ *
++ *   running --freeze--> frozen --release/evict--> frozen + revoked mappings
++ *      ^                                                   |
++ *      +-------------------------thaw----------------------+
++ *
++ * Releasing a mapping unmaps its sgt but keeps the dma-buf attachment, so
++ * nvmap can send move_notify through it and thaw can re-map it.
++ */
++
++#ifndef NVGPU_OS_LINUX_VM_SWAP_H
++#define NVGPU_OS_LINUX_VM_SWAP_H
++
++#include <linux/types.h>
++#include <nvgpu/types.h>
++
++struct gk20a;
++struct vm_gk20a;
++struct dma_buf_attach_ops;
++
++/* Importer ops for nvgpu's dynamic dma-buf attachments. */
++extern const struct dma_buf_attach_ops nvgpu_vm_swap_attach_ops;
++
++/*
++ * A TSG recorded at freeze time. tgid is used on thaw to make sure the
++ * TSG was not freed and handed to another process in the meantime.
++ */
++struct nvgpu_vm_swap_tsg {
++	u32 tsgid;
++	pid_t tgid;
++};
++
++/* Default minimum mapping size to release; tunable via debugfs. */
++#define NVGPU_VM_SWAP_DEFAULT_MIN_SIZE	(16ULL << 20)
++
++int nvgpu_vm_swap_freeze(struct vm_gk20a *vm);
++int nvgpu_vm_swap_release(struct vm_gk20a *vm, u64 min_size);
++int nvgpu_vm_swap_thaw(struct vm_gk20a *vm);
++int nvgpu_vm_swap_evict(struct vm_gk20a *vm, u64 min_size);
++
++/*
++ * Find the VM of process @tgid and take a reference (nvgpu_vm_get).
++ * The caller must nvgpu_vm_put() it. Returns NULL if not found.
++ */
++struct vm_gk20a *nvgpu_vm_swap_find_vm_by_tgid(struct gk20a *g, pid_t tgid);
++
++#endif /* NVGPU_OS_LINUX_VM_SWAP_H */
+--- /dev/null
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/debug_swap.c
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * debugfs interface to freeze / release / evict / thaw a process's GPU VM.
++ *
++ * Directory: /sys/kernel/debug/17000000.gpu/swap/
++ *   freeze    write a pid: freeze its VM
++ *   release   write a pid: release its large mappings, pages stay in place
++ *   evict     write a pid: nvmap prepare -> release -> swap pages out to
++ *             shmem (the VM must be frozen first)
++ *   thaw      write a pid: rebuild the mappings (nvmap swaps in on demand)
++ *             and unfreeze
++ *   min_size  minimum mapping size in bytes to release, default 16 MiB
++ *   status    per-VM state
++ *
++ * Example: echo 5755 | sudo tee /sys/kernel/debug/17000000.gpu/swap/freeze
++ */
++
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++
++#include <nvgpu/gk20a.h>
++#include <nvgpu/vm.h>
++#include <nvgpu/channel.h>
++#include <nvgpu/lock.h>
++#include <nvgpu/nvgpu_init.h>
++
++#include "os_linux.h"
++#include "vm_swap.h"
++#include "debug_swap.h"
++
++static u64 swap_min_size = NVGPU_VM_SWAP_DEFAULT_MIN_SIZE;
++
++/*
++ * Common write handler: parse a pid, look up its VM, keep the GPU powered
++ * (freeze/thaw/evict touch registers and flush the TLB) and run @op.
++ */
++static ssize_t swap_write_common(struct file *file, const char __user *ubuf,
++		size_t count, int (*op)(struct vm_gk20a *vm))
++{
++	struct gk20a *g = file->private_data;
++	struct vm_gk20a *vm;
++	int pid;
++	int ret;
++
++	ret = kstrtoint_from_user(ubuf, count, 10, &pid);
++	if (ret < 0)
++		return ret;
++
++	vm = nvgpu_vm_swap_find_vm_by_tgid(g, pid);
++	if (vm == NULL)
++		return -ESRCH;
++
++	ret = gk20a_busy(g);
++	if (ret != 0) {
++		nvgpu_vm_put(vm);
++		return ret;
++	}
++
++	ret = op(vm);
++
++	gk20a_idle(g);
++	nvgpu_vm_put(vm);
++
++	nvgpu_info(g, "swap: pid %d ret %d", pid, ret);
++
++	return ret < 0 ? ret : (ssize_t)count;
++}
++
++static int swap_release_op(struct vm_gk20a *vm)
++{
++	return nvgpu_vm_swap_release(vm, swap_min_size);
++}
++
++static int swap_evict_op(struct vm_gk20a *vm)
++{
++	return nvgpu_vm_swap_evict(vm, swap_min_size);
++}
++
++static ssize_t swap_freeze_write(struct file *file, const char __user *ubuf,
++		size_t count, loff_t *ppos)
++{
++	return swap_write_common(file, ubuf, count, nvgpu_vm_swap_freeze);
++}
++
++static ssize_t swap_release_write(struct file *file, const char __user *ubuf,
++		size_t count, loff_t *ppos)
++{
++	return swap_write_common(file, ubuf, count, swap_release_op);
++}
++
++static ssize_t swap_evict_write(struct file *file, const char __user *ubuf,
++		size_t count, loff_t *ppos)
++{
++	return swap_write_common(file, ubuf, count, swap_evict_op);
++}
++
++static ssize_t swap_thaw_write(struct file *file, const char __user *ubuf,
++		size_t count, loff_t *ppos)
++{
++	return swap_write_common(file, ubuf, count, nvgpu_vm_swap_thaw);
++}
++
++static const struct file_operations swap_freeze_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = swap_freeze_write,
++	.llseek = noop_llseek,
++};
++
++static const struct file_operations swap_release_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = swap_release_write,
++	.llseek = noop_llseek,
++};
++
++static const struct file_operations swap_evict_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = swap_evict_write,
++	.llseek = noop_llseek,
++};
++
++static const struct file_operations swap_thaw_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = swap_thaw_write,
++	.llseek = noop_llseek,
++};
++
++/*
++ * One line per VM that has channels (a VM shared by several channels is
++ * printed once). Channel references keep the VMs alive while we look.
++ */
++#define SWAP_STATUS_MAX_VMS	32U
++
++static int swap_status_show(struct seq_file *s, void *unused)
++{
++	struct gk20a *g = s->private;
++	struct vm_gk20a *seen[SWAP_STATUS_MAX_VMS];
++	u32 num_seen = 0;
++	u32 chid, i;
++
++	for (chid = 0; chid < g->fifo.num_channels; chid++) {
++		struct nvgpu_channel *ch = nvgpu_channel_from_id(g, chid);
++		struct vm_gk20a *vm;
++		bool frozen;
++		u32 num_tsgs, num_bufs;
++		u64 revoked;
++
++		if (ch == NULL)
++			continue;
++
++		vm = ch->vm;
++		if (vm == NULL) {
++			nvgpu_channel_put(ch);
++			continue;
++		}
++
++		for (i = 0; i < num_seen; i++) {
++			if (seen[i] == vm)
++				break;
++		}
++		if (i < num_seen) {
++			nvgpu_channel_put(ch);
++			continue;
++		}
++		if (num_seen == SWAP_STATUS_MAX_VMS) {
++			seq_puts(s, "(more VMs omitted)\n");
++			nvgpu_channel_put(ch);
++			break;
++		}
++		seen[num_seen++] = vm;
++
++		nvgpu_mutex_acquire(&vm->swap_lock);
++		frozen = vm->swap_frozen;
++		num_tsgs = vm->swap_num_tsgs;
++		revoked = vm->swap_revoked_bytes;
++		num_bufs = vm->num_user_mapped_buffers;
++		nvgpu_mutex_release(&vm->swap_lock);
++
++		seq_printf(s, "tgid %d vm %s frozen %d tsgs %u revoked %llu MiB mapped_bufs %u\n",
++			   ch->tgid, vm->name, frozen, num_tsgs,
++			   revoked >> 20, num_bufs);
++
++		nvgpu_channel_put(ch);
++	}
++
++	if (num_seen == 0)
++		seq_puts(s, "no VMs with channels\n");
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(swap_status);
++
++void nvgpu_swap_debugfs_init(struct gk20a *g)
++{
++	struct nvgpu_os_linux *l = nvgpu_os_linux_from_gk20a(g);
++	struct dentry *swap_root;
++
++	swap_root = debugfs_create_dir("swap", l->debugfs);
++	if (IS_ERR_OR_NULL(swap_root))
++		return;
++
++	debugfs_create_file("freeze", 0200, swap_root, g, &swap_freeze_fops);
++	debugfs_create_file("release", 0200, swap_root, g, &swap_release_fops);
++	debugfs_create_file("evict", 0200, swap_root, g, &swap_evict_fops);
++	debugfs_create_file("thaw", 0200, swap_root, g, &swap_thaw_fops);
++	debugfs_create_file("status", 0400, swap_root, g, &swap_status_fops);
++	debugfs_create_u64("min_size", 0600, swap_root, &swap_min_size);
++}
+--- /dev/null
++++ b/nvgpu/drivers/gpu/nvgpu/os/linux/debug_swap.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef NVGPU_OS_LINUX_DEBUG_SWAP_H
++#define NVGPU_OS_LINUX_DEBUG_SWAP_H
++
++struct gk20a;
++
++void nvgpu_swap_debugfs_init(struct gk20a *g);
++
++#endif /* NVGPU_OS_LINUX_DEBUG_SWAP_H */

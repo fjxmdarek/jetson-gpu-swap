@@ -1,0 +1,9 @@
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -1787,3 +1787,6 @@
+ CONFIG_CORESIGHT_CTI=m
+ CONFIG_CORESIGHT_TRBE=m
+ CONFIG_MEMTEST=y
++
++# Let dynamic dma-buf exporters move buffers (move_notify), needed for GPU swap
++CONFIG_DMABUF_MOVE_NOTIFY=y
